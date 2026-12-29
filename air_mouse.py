@@ -1,12 +1,19 @@
-
 import cv2
 import mediapipe as mp
 import pyautogui
 import time
 import threading
+import sys
 
 import numpy as np
 import pyvirtualcam
+
+# Pillow is used to render actual emoji graphics.
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    PILLOW_AVAILABLE = True
+except ImportError:
+    PILLOW_AVAILABLE = False
 
 from pathlib import Path
 from collections import deque
@@ -16,8 +23,19 @@ from PySide6.QtCore import QThread, Signal
 from config import config
 
 
-MODEL_PATH = Path("models/hand_landmarker.task")
-SEGMENTATION_MODEL_PATH = Path(
+def resource_path(relative_path):
+    """Get the correct path in development and packaged builds."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        base_path = Path(sys._MEIPASS)
+    else:
+        base_path = Path(__file__).resolve().parent
+
+    return base_path / relative_path
+
+
+MODEL_PATH = resource_path("models/hand_landmarker.task")
+
+SEGMENTATION_MODEL_PATH = resource_path(
     "models/selfie_multiclass_256x256.tflite"
 )
 
@@ -39,6 +57,7 @@ class AirMouseWorker(QThread):
     telemetry_updated = Signal(dict)
     invisibility_changed = Signal(bool)
     background_status = Signal(str)
+    reaction_triggered = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -70,6 +89,10 @@ class AirMouseWorker(QThread):
         self.last_gesture_action_time = 0.0
         self.gesture_cooldown = 0.7
 
+        # Live GUI information
+        self.current_gesture = "NO HAND"
+        self.last_action = "—"
+
         # Invisibility mode
         self.invisibility_enabled = False
         self.segmentation_available = SEGMENTATION_MODEL_PATH.exists()
@@ -77,10 +100,34 @@ class AirMouseWorker(QThread):
         self.background_capture_requested = False
         self.invisibility_lock = threading.Lock()
 
-        # Joined palms gesture
-        self.joined_palms_since = None
-        self.joined_palms_triggered = False
-        self.joined_palms_hold_seconds = 1.0
+        # Single-hand thumbs-up
+        self.thumbs_up_since = None
+        self.thumbs_up_triggered = False
+        self.thumbs_up_hold_seconds = 0.7
+        self.thumbs_up_cooldown = 1.5
+        self.thumbs_up_last_trigger = 0.0
+
+        # Multi-hand reactions
+        self.reaction_hold_seconds = 0.65
+        self.reaction_cooldown = 1.5
+
+        self.reaction_candidate = None
+        self.reaction_since = None
+        self.reaction_triggered_once = False
+        self.last_reaction_time = 0.0
+
+        # Small grace period prevents accidental retriggering
+        # when MediaPipe briefly loses a hand.
+        self.reaction_lost_since = None
+        self.reaction_grace_seconds = 0.20
+
+        self.active_reaction = None
+        self.reaction_started_at = 0.0
+        self.reaction_display_until = 0.0
+        self.reaction_animation_duration = 2.4
+
+        # Emoji font cache
+        self.emoji_font_cache = {}
 
     # ======================================
     # TRACKING CONTROLS
@@ -179,91 +226,445 @@ class AirMouseWorker(QThread):
         return True
 
     # ======================================
-    # JOINED PALMS GESTURE
+    # THUMBS UP DETECTION
     # ======================================
 
-    def handle_joined_palms(self, joined):
+    def detect_thumbs_up(self, landmarks):
+
+        thumb_tip = landmarks[4]
+        thumb_ip = landmarks[3]
+        wrist = landmarks[0]
+
+        thumb_extended = thumb_tip.y < thumb_ip.y - 0.025
+
+        finger_pairs = [
+            (landmarks[8], landmarks[6]),
+            (landmarks[12], landmarks[10]),
+            (landmarks[16], landmarks[14]),
+            (landmarks[20], landmarks[18])
+        ]
+
+        folded_count = 0
+
+        for fingertip, pip in finger_pairs:
+
+            tip_distance = self.distance_between(fingertip, wrist)
+            pip_distance = self.distance_between(pip, wrist)
+
+            if tip_distance < pip_distance:
+                folded_count += 1
+
+        return thumb_extended and folded_count >= 3
+
+    def detect_thumbs_down(self, landmarks):
+
+        thumb_tip = landmarks[4]
+        thumb_ip = landmarks[3]
+        wrist = landmarks[0]
+
+        thumb_extended = thumb_tip.y > thumb_ip.y + 0.025
+
+        finger_pairs = [
+            (landmarks[8], landmarks[6]),
+            (landmarks[12], landmarks[10]),
+            (landmarks[16], landmarks[14]),
+            (landmarks[20], landmarks[18])
+        ]
+
+        folded_count = 0
+
+        for fingertip, pip in finger_pairs:
+            tip_distance = self.distance_between(fingertip, wrist)
+            pip_distance = self.distance_between(pip, wrist)
+
+            if tip_distance < pip_distance:
+                folded_count += 1
+
+        return thumb_extended and folded_count >= 3
+
+    def handle_thumbs_up(self, detected):
 
         now = time.perf_counter()
 
-        # Hands separated: re-arm the gesture.
-        if not joined:
+        if not detected:
 
-            if self.joined_palms_triggered:
-                self.background_status.emit(
-                    "GESTURE READY - Join palms again"
-                )
-
-            self.joined_palms_since = None
-            self.joined_palms_triggered = False
-            return
-
-        # Prevent repeated toggles while hands remain together.
-        if self.joined_palms_triggered:
-            return
-
-        # Start hold timer.
-        if self.joined_palms_since is None:
-
-            self.joined_palms_since = now
-
-            self.background_status.emit(
-                "JOINED PALMS - Hold for 1 second"
-            )
-            return
-
-        elapsed = now - self.joined_palms_since
-
-        if elapsed >= self.joined_palms_hold_seconds:
-
-            self.joined_palms_triggered = True
-
-            success = self.toggle_invisibility()
-
-            if success:
-                self.background_status.emit(
-                    "GESTURE SUCCESS - Invisibility toggled"
-                )
-            else:
-                self.background_status.emit(
-                    "GESTURE FAILED - Check background capture"
-                )
-
-    def are_palms_joined(self, hands):
-        """Detect two hands held together in a prayer-like position."""
-
-        if len(hands) != 2:
+            self.thumbs_up_since = None
+            self.thumbs_up_triggered = False
             return False
 
-        centers = []
-        scales = []
+        if self.thumbs_up_since is None:
+            self.thumbs_up_since = now
 
-        for hand in hands:
+        self.handle_gesture("UNKNOWN")
 
-            palm_points = [hand[i] for i in (0, 5, 9, 13, 17)]
+        if self.thumbs_up_triggered:
+            return True
 
-            center_x = sum(p.x for p in palm_points) / len(palm_points)
-            center_y = sum(p.y for p in palm_points) / len(palm_points)
+        if now - self.thumbs_up_since < self.thumbs_up_hold_seconds:
+            return True
 
-            wrist = hand[0]
-            middle_mcp = hand[9]
+        if now - self.thumbs_up_last_trigger < self.thumbs_up_cooldown:
+            return True
 
-            scale = (
-                (wrist.x - middle_mcp.x) ** 2
-                + (wrist.y - middle_mcp.y) ** 2
-            ) ** 0.5
+        self.thumbs_up_triggered = True
+        self.thumbs_up_last_trigger = now
 
-            centers.append((center_x, center_y))
-            scales.append(scale)
+        success = self.toggle_invisibility()
 
-        center_distance = (
-            (centers[0][0] - centers[1][0]) ** 2
-            + (centers[0][1] - centers[1][1]) ** 2
+        if success:
+
+            self.last_action = (
+                "INVISIBILITY ON"
+                if self.invisibility_enabled
+                else "INVISIBILITY OFF"
+            )
+
+            self.background_status.emit(
+                "THUMBS UP DETECTED - Invisibility toggled"
+            )
+
+        else:
+
+            self.last_action = "BACKGROUND REQUIRED"
+
+            self.background_status.emit(
+                "THUMBS UP DETECTED - Capture background first"
+            )
+
+        return True
+
+    # ======================================
+    # MULTI-HAND REACTION DETECTION
+    # ======================================
+
+    def distance_between(self, point_a, point_b):
+
+        return (
+            (point_a.x - point_b.x) ** 2
+            + (point_a.y - point_b.y) ** 2
         ) ** 0.5
 
-        average_scale = max(sum(scales) / 2, 0.001)
+    def detect_multi_hand_reaction(self, hands):
 
-        return center_distance / average_scale < 0.80
+        if len(hands) != 2:
+            return None
+
+        hand_a, hand_b = hands
+
+        gesture_a = (
+            "THUMBS UP"
+            if self.detect_thumbs_up(hand_a)
+            else self.detect_gesture(hand_a)
+        )
+
+        gesture_b = (
+            "THUMBS UP"
+            if self.detect_thumbs_up(hand_b)
+            else self.detect_gesture(hand_b)
+        )
+
+        # Double thumbs-up
+        if gesture_a == "THUMBS UP" and gesture_b == "THUMBS UP":
+            return "LIKE"
+
+        # Double peace
+        if gesture_a == "TWO FINGERS" and gesture_b == "TWO FINGERS":
+            return "CELEBRATE"
+
+        # Double open palm
+        if gesture_a == "OPEN PALM" and gesture_b == "OPEN PALM":
+            return "WAVE"
+
+        # Hand-heart approximation
+        thumb_distance = self.distance_between(
+            hand_a[4], hand_b[4]
+        )
+
+        index_distance = self.distance_between(
+            hand_a[8], hand_b[8]
+        )
+
+        heart_pose = (
+            thumb_distance < 0.18
+            and index_distance < 0.18
+            and self.distance_between(hand_a[4], hand_a[8]) > 0.025
+            and self.distance_between(hand_b[4], hand_b[8]) > 0.025
+        )
+
+        if heart_pose:
+            return "LOVE"
+
+        return None
+
+    def handle_multi_hand_reaction(self, reaction):
+
+        now = time.perf_counter()
+
+        if reaction is None:
+
+            if self.reaction_candidate is not None:
+
+                if self.reaction_lost_since is None:
+                    self.reaction_lost_since = now
+
+                if (
+                    now - self.reaction_lost_since
+                    < self.reaction_grace_seconds
+                ):
+                    return True
+
+            self.reaction_candidate = None
+            self.reaction_since = None
+            self.reaction_triggered_once = False
+            self.reaction_lost_since = None
+
+            return False
+
+        self.reaction_lost_since = None
+
+        if reaction != self.reaction_candidate:
+
+            self.reaction_candidate = reaction
+            self.reaction_since = now
+            self.reaction_triggered_once = False
+
+            return True
+
+        if self.reaction_triggered_once:
+            return True
+
+        if self.reaction_since is None:
+            self.reaction_since = now
+            return True
+
+        if now - self.reaction_since < self.reaction_hold_seconds:
+            return True
+
+        if now - self.last_reaction_time < self.reaction_cooldown:
+            return True
+
+        self.reaction_triggered_once = True
+        self.last_reaction_time = now
+
+        self.active_reaction = reaction
+        self.reaction_started_at = now
+        self.reaction_display_until = (
+            now + self.reaction_animation_duration
+        )
+
+        self.last_action = f"{reaction} REACTION"
+
+        self.reaction_triggered.emit(reaction)
+
+        return True
+
+    # ======================================
+    # EMOJI RENDERING
+    # ======================================
+
+    def get_emoji_font(self, size):
+
+        if not PILLOW_AVAILABLE:
+            return None
+
+        size = max(16, int(size))
+
+        if size in self.emoji_font_cache:
+            return self.emoji_font_cache[size]
+
+        font_paths = [
+            Path("C:/Windows/Fonts/seguiemj.ttf"),
+            Path("C:/Windows/Fonts/seguisym.ttf"),
+        ]
+
+        font = None
+
+        for font_path in font_paths:
+
+            if font_path.exists():
+
+                try:
+                    font = ImageFont.truetype(
+                        str(font_path),
+                        size
+                    )
+                    break
+
+                except Exception:
+                    pass
+
+        if font is None:
+            font = ImageFont.load_default()
+
+        self.emoji_font_cache[size] = font
+
+        return font
+
+    def get_reaction_emojis(self, reaction):
+
+        emoji_sets = {
+            "LIKE": ["❤️", "💖", "💗", "💕", "💘", "💞", "💓", "🩷"],
+            "LOVE": ["💖", "💞", "🩷", "💗", "💕", "❤️", "💘", "💝"],
+            "CELEBRATE": ["🎉", "✨", "🎊", "🥳", "⭐", "💫", "🌟", "🎈"],
+            "WAVE": ["👋", "✨", "💫", "🌟", "🫧", "⭐", "👋", "✨"],
+            "CANCEL": ["🚫", "❌", "⛔", "✖️", "🙅", "🚫", "❌", "⛔"],
+            "ROCK": ["🤘", "🤘", "🎸", "🤘", "⚡", "🤘", "✨", "🤘"]
+        }
+
+        return emoji_sets.get(reaction, ["✨", "⭐", "💫"])
+
+    def draw_reaction_overlay(self, frame):
+
+        if self.active_reaction is None:
+            return frame
+
+        now = time.perf_counter()
+
+        if now > self.reaction_display_until:
+
+            self.active_reaction = None
+            return frame
+
+        # Fallback if Pillow is unavailable.
+        if not PILLOW_AVAILABLE:
+            return frame
+
+        h, w = frame.shape[:2]
+
+        elapsed = now - self.reaction_started_at
+
+        emojis = (
+            self.get_reaction_emojis(self.active_reaction) * 4
+        )[:32]
+
+        overlay = Image.new(
+            "RGBA",
+            (w, h),
+            (0, 0, 0, 0)
+        )
+
+        # Each particle has its own position, speed and timing.
+        for index, emoji in enumerate(emojis):
+
+            phase = (index % 5) * 0.055
+            particle_time = elapsed - phase
+
+            if particle_time < 0:
+                continue
+
+            particle_lifetime = 1.95
+
+            if particle_time > particle_lifetime:
+                continue
+
+            horizontal_position = (
+                0.08 + ((index * 37) % 84) / 100
+            )
+
+            start_height = (
+                0.88 - ((index % 4) * 0.065)
+            )
+
+            speed = 0.24 + ((index % 5) * 0.035)
+
+            x = int(horizontal_position * w)
+
+            y = int(
+                (
+                    start_height
+                    - particle_time * speed
+                ) * h
+            )
+
+            # Gentle side-to-side movement.
+            x += int(
+                np.sin(particle_time * 3.2 + index) * 15
+            )
+
+            if y < -50 or y > h + 50:
+                continue
+
+            # Fade in and fade out.
+            fade_in = min(1.0, particle_time / 0.15)
+
+            fade_out = min(
+                1.0,
+                (particle_lifetime - particle_time) / 0.45
+            )
+
+            opacity = max(
+                0.0,
+                min(fade_in, fade_out)
+            )
+
+            if opacity <= 0:
+                continue
+
+            font_size = int(
+                h * (0.065 + (index % 3) * 0.012)
+            )
+
+            font = self.get_emoji_font(font_size)
+
+            glyph_size = font_size * 2
+
+            glyph = Image.new(
+                "RGBA",
+                (glyph_size, glyph_size),
+                (0, 0, 0, 0)
+            )
+
+            glyph_draw = ImageDraw.Draw(glyph)
+
+            try:
+
+                glyph_draw.text(
+                    (font_size // 2, font_size // 3),
+                    emoji,
+                    font=font,
+                    embedded_color=True
+                )
+
+            except TypeError:
+
+                glyph_draw.text(
+                    (font_size // 2, font_size // 3),
+                    emoji,
+                    font=font,
+                    fill=(255, 255, 255, 255)
+                )
+
+            alpha = glyph.getchannel("A")
+
+            alpha = alpha.point(
+                lambda value: int(value * opacity)
+            )
+
+            glyph.putalpha(alpha)
+
+            overlay.alpha_composite(
+                glyph,
+                (
+                    x - glyph_size // 2,
+                    y - glyph_size // 2
+                )
+            )
+
+        base = Image.fromarray(
+            cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        ).convert("RGBA")
+
+        combined = Image.alpha_composite(
+            base,
+            overlay
+        )
+
+        result = cv2.cvtColor(
+            np.array(combined.convert("RGB")),
+            cv2.COLOR_RGB2BGR
+        )
+
+        return result
 
     # ======================================
     # INVISIBILITY PROCESSING
@@ -334,7 +735,9 @@ class AirMouseWorker(QThread):
             0
         )
 
-        alpha = np.clip(alpha, 0.0, 1.0)[:, :, np.newaxis]
+        alpha = np.clip(
+            alpha, 0.0, 1.0
+        )[:, :, np.newaxis]
 
         return (
             frame.astype(np.float32) * (1.0 - alpha)
@@ -457,6 +860,14 @@ class AirMouseWorker(QThread):
         if pinch_ratio < 0.30:
             return "PINCH"
 
+        elif (
+            index_extended
+            and pinky_extended
+            and not middle_extended
+            and not ring_extended
+        ):
+            return "ROCK SIGN"
+
         elif extended_count == 4:
             return "OPEN PALM"
 
@@ -488,14 +899,14 @@ class AirMouseWorker(QThread):
         if self.gesture_candidate_count < self.gesture_stable_frames:
             return
 
-        # These gestures do not trigger actions.
-        if gesture in ("FIST", "NO HAND", "UNKNOWN", "OPEN PALM"):
+        if gesture in (
+            "FIST", "NO HAND", "UNKNOWN", "OPEN PALM", "ROCK SIGN"
+        ):
             self.last_action_gesture = None
             return
 
         current_time = time.perf_counter()
 
-        # Prevent repeated clicks while holding a gesture.
         if gesture == self.last_action_gesture:
             return
 
@@ -509,10 +920,14 @@ class AirMouseWorker(QThread):
         self.last_gesture_action_time = current_time
 
         if gesture == "PINCH" and self.tracking_enabled:
+
             pyautogui.click(button="left")
+            self.last_action = "LEFT CLICK"
 
         elif gesture == "TWO FINGERS" and self.tracking_enabled:
+
             pyautogui.click(button="right")
+            self.last_action = "RIGHT CLICK"
 
     # ======================================
     # COORDINATE MAPPING
@@ -674,8 +1089,22 @@ class AirMouseWorker(QThread):
             self.last_action_gesture = None
             self.last_gesture_action_time = 0.0
 
-            self.joined_palms_since = None
-            self.joined_palms_triggered = False
+            self.current_gesture = "NO HAND"
+            self.last_action = "—"
+
+            self.thumbs_up_since = None
+            self.thumbs_up_triggered = False
+            self.thumbs_up_last_trigger = 0.0
+
+            self.reaction_candidate = None
+            self.reaction_since = None
+            self.reaction_triggered_once = False
+            self.reaction_lost_since = None
+            self.last_reaction_time = 0.0
+
+            self.active_reaction = None
+            self.reaction_started_at = 0.0
+            self.reaction_display_until = 0.0
 
             start_time = time.perf_counter()
             previous_frame_time = start_time
@@ -697,7 +1126,6 @@ class AirMouseWorker(QThread):
                 min_tracking_confidence=config.tracking_confidence
             )
 
-            # Load segmentation model once.
             if SEGMENTATION_MODEL_PATH.exists():
 
                 segmenter_options = (
@@ -758,7 +1186,6 @@ class AirMouseWorker(QThread):
 
                         clean_frame = frame.copy()
 
-                        # Background capture request.
                         with self.invisibility_lock:
 
                             capture_requested = (
@@ -815,42 +1242,121 @@ class AirMouseWorker(QThread):
                         hands = results.hand_landmarks or []
                         hand_detected = bool(hands)
 
-                        joined_palms = self.are_palms_joined(hands)
+                        hand = None
 
                         if len(hands) == 2:
 
-                            self.handle_joined_palms(joined_palms)
+                            self.thumbs_up_since = None
+                            self.thumbs_up_triggered = False
 
                             self.handle_gesture("NO HAND")
 
                             for detected_hand in hands:
                                 self.draw_hand(frame, detected_hand)
 
-                            gesture_text = (
-                                "JOINED PALMS - HOLD"
-                                if joined_palms
-                                else "TWO HANDS DETECTED"
+                            reaction = self.detect_multi_hand_reaction(
+                                hands
                             )
 
-                            hand = hands[0]
+                            reaction_active = (
+                                self.handle_multi_hand_reaction(reaction)
+                            )
+
+                            if reaction_active and reaction is not None:
+                                gesture_text = f"{reaction} - HOLD"
+                            else:
+                                gesture_text = "TWO HANDS DETECTED"
+
+                            if reaction is not None:
+                                self.current_gesture = (
+                                    f"{reaction} REACTION"
+                                )
+                            else:
+                                self.current_gesture = "TWO HANDS"
+
+                            # Two-hand reactions do not move the cursor.
+                            hand = None
 
                         elif len(hands) == 1:
-
-                            self.handle_joined_palms(False)
 
                             hand = hands[0]
 
                             self.draw_hand(frame, hand)
 
-                            gesture = self.detect_gesture(hand)
+                            thumbs_down = self.detect_thumbs_down(hand)
 
-                            self.handle_gesture(gesture)
+                            if thumbs_down:
 
-                            gesture_text = f"Gesture: {gesture}"
+                                self.thumbs_up_since = None
+                                self.thumbs_up_triggered = False
+
+                                reaction_active = self.handle_multi_hand_reaction(
+                                    "CANCEL"
+                                )
+
+                                if (
+                                    reaction_active
+                                    and self.reaction_triggered_once
+                                ):
+                                    gesture_text = "CANCEL REACTION"
+                                    self.current_gesture = "CANCEL REACTION"
+                                else:
+                                    gesture_text = "THUMBS DOWN - HOLD"
+                                    self.current_gesture = "THUMBS DOWN"
+
+                                # Thumbs-down is a command gesture, not cursor input.
+                                hand = None
+
+                            else:
+
+                                thumbs_up = self.detect_thumbs_up(hand)
+
+                                if thumbs_up:
+
+                                    self.handle_multi_hand_reaction(None)
+                                    self.handle_thumbs_up(True)
+
+                                    gesture_text = "THUMBS UP - HOLD"
+                                    self.current_gesture = "THUMBS UP"
+
+                                else:
+
+                                    self.handle_thumbs_up(False)
+
+                                    gesture = self.detect_gesture(hand)
+
+                                    if gesture == "ROCK SIGN":
+                                        reaction_active = self.handle_multi_hand_reaction(
+                                            "ROCK"
+                                        )
+
+                                        if (
+                                            reaction_active
+                                            and self.reaction_triggered_once
+                                        ):
+                                            gesture_text = "🤘 ROCK SIGN REACTION"
+                                        else:
+                                            gesture_text = "🤘 ROCK SIGN - HOLD"
+
+                                        self.current_gesture = "ROCK SIGN"
+                                        # Rock sign is a reaction command, not cursor input.
+                                        hand = None
+
+                                    else:
+                                        self.handle_multi_hand_reaction(None)
+                                        self.handle_gesture(gesture)
+                                        gesture_text = f"Gesture: {gesture}"
+                                        self.current_gesture = gesture
 
                         else:
 
-                            self.handle_joined_palms(False)
+                            self.thumbs_up_since = None
+                            self.thumbs_up_triggered = False
+
+                            self.reaction_candidate = None
+                            self.reaction_since = None
+                            self.reaction_triggered_once = False
+                            self.reaction_lost_since = None
 
                             self.reacquire_hand = True
 
@@ -858,6 +1364,7 @@ class AirMouseWorker(QThread):
 
                             hand = None
                             gesture_text = "Gesture: NO HAND"
+                            self.current_gesture = "NO HAND"
 
                         cv2.putText(
                             frame,
@@ -869,7 +1376,6 @@ class AirMouseWorker(QThread):
                             2
                         )
 
-                        # Mouse movement from first detected hand.
                         if hand is not None and self.tracking_enabled:
 
                             if self.reacquire_hand:
@@ -902,10 +1408,15 @@ class AirMouseWorker(QThread):
 
                             self.reacquire_hand = True
 
-                        # Process invisibility output.
                         virtual_output = self.apply_invisibility(
                             clean_frame,
                             segmenter
+                        )
+
+                        # Emoji effects are applied after invisibility,
+                        # so they remain visible in the virtual camera.
+                        virtual_output = self.draw_reaction_overlay(
+                            virtual_output
                         )
 
                         virtual_camera.send(virtual_output)
@@ -978,14 +1489,17 @@ class AirMouseWorker(QThread):
                             "tracking_enabled": self.tracking_enabled,
                             "camera_connected": True,
                             "uptime": int(uptime),
+
                             "avg_fps": metrics["avg_fps"],
                             "avg_processing_ms": metrics["avg_processing_ms"],
                             "detection_rate": metrics["detection_rate"],
                             "total_frames": metrics["total_frames"],
-                            "hand_loss_duration": metrics["hand_loss_duration"]
+                            "hand_loss_duration": metrics["hand_loss_duration"],
+
+                            "current_gesture": self.current_gesture,
+                            "last_action": self.last_action
                         })
 
-                        # Keep processed output in AirControl preview.
                         preview_frame = virtual_output.copy()
                         self.frame_ready.emit(preview_frame)
 

@@ -11,3 +11,12 @@ Thumbs.db
 build/
 dist/
 *.spec
+
+# PyInstaller and release output
+build_temp/
+dist_release/
+AirControlPro-Windows-v*/
+AirControlPro-Windows-v*.zip
+
+# Large demonstration video (keep local)
+Demonstration of Use.mp4
