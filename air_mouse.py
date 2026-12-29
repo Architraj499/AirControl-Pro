@@ -8,6 +8,22 @@ import sys
 import numpy as np
 import pyvirtualcam
 
+# Optional Windows system controls. Install pycaw and screen-brightness-control
+# to enable the fist/open-palm vertical gesture controls.
+try:
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+    from comtypes import CLSCTX_ALL
+    from ctypes import cast, POINTER
+    VOLUME_CONTROL_AVAILABLE = True
+except ImportError:
+    VOLUME_CONTROL_AVAILABLE = False
+
+try:
+    import screen_brightness_control as sbc
+    BRIGHTNESS_CONTROL_AVAILABLE = True
+except ImportError:
+    BRIGHTNESS_CONTROL_AVAILABLE = False
+
 # Pillow is used to render actual emoji graphics.
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -129,6 +145,17 @@ class AirMouseWorker(QThread):
         # Emoji font cache
         self.emoji_font_cache = {}
 
+        # Vertical gesture controls (✊ volume / 🖐️ brightness).
+        self.vertical_control_gesture = None
+        self.vertical_control_started_at = 0.0
+        self.vertical_control_anchor_y = None
+        self.vertical_control_hold_seconds = 0.35
+        self.vertical_control_deadband = 0.035
+        self.vertical_control_step = 4
+        self.last_system_control_time = 0.0
+        self.system_control_interval = 0.045
+        self.system_control_value = None
+
     # ======================================
     # TRACKING CONTROLS
     # ======================================
@@ -229,13 +256,44 @@ class AirMouseWorker(QThread):
     # THUMBS UP DETECTION
     # ======================================
 
+    def _detect_thumb_direction(self, landmarks):
+
+        wrist = landmarks[0]
+        thumb_mcp = landmarks[2]
+        thumb_ip = landmarks[3]
+        thumb_tip = landmarks[4]
+        middle_mcp = landmarks[9]
+
+        # Normalise thumb extension against palm size
+        palm_scale = self.distance_between(wrist, middle_mcp)
+
+        if palm_scale < 0.001:
+            return None
+
+        thumb_length = self.distance_between(thumb_mcp, thumb_tip)
+        thumb_extension = self.distance_between(thumb_mcp, thumb_tip) / palm_scale
+
+        # Check that the thumb is actually extended
+        if thumb_extension < 0.55:
+            return None
+
+        # Check thumb direction
+        vertical_change = thumb_tip.y - thumb_mcp.y
+
+        if vertical_change < -0.12 * palm_scale:
+            return "UP"
+
+        elif vertical_change > 0.12 * palm_scale:
+            return "DOWN"
+
+        return None
+
     def detect_thumbs_up(self, landmarks):
 
-        thumb_tip = landmarks[4]
-        thumb_ip = landmarks[3]
-        wrist = landmarks[0]
+        direction = self._detect_thumb_direction(landmarks)
 
-        thumb_extended = thumb_tip.y < thumb_ip.y - 0.025
+        if direction != "UP":
+            return False
 
         finger_pairs = [
             (landmarks[8], landmarks[6]),
@@ -244,25 +302,20 @@ class AirMouseWorker(QThread):
             (landmarks[20], landmarks[18])
         ]
 
-        folded_count = 0
+        folded_count = sum(
+            self.distance_between(tip, landmarks[0])
+            < self.distance_between(pip, landmarks[0])
+            for tip, pip in finger_pairs
+        )
 
-        for fingertip, pip in finger_pairs:
-
-            tip_distance = self.distance_between(fingertip, wrist)
-            pip_distance = self.distance_between(pip, wrist)
-
-            if tip_distance < pip_distance:
-                folded_count += 1
-
-        return thumb_extended and folded_count >= 3
+        return folded_count == 4
 
     def detect_thumbs_down(self, landmarks):
 
-        thumb_tip = landmarks[4]
-        thumb_ip = landmarks[3]
-        wrist = landmarks[0]
+        direction = self._detect_thumb_direction(landmarks)
 
-        thumb_extended = thumb_tip.y > thumb_ip.y + 0.025
+        if direction != "DOWN":
+            return False
 
         finger_pairs = [
             (landmarks[8], landmarks[6]),
@@ -271,16 +324,13 @@ class AirMouseWorker(QThread):
             (landmarks[20], landmarks[18])
         ]
 
-        folded_count = 0
+        folded_count = sum(
+            self.distance_between(tip, landmarks[0])
+            < self.distance_between(pip, landmarks[0])
+            for tip, pip in finger_pairs
+        )
 
-        for fingertip, pip in finger_pairs:
-            tip_distance = self.distance_between(fingertip, wrist)
-            pip_distance = self.distance_between(pip, wrist)
-
-            if tip_distance < pip_distance:
-                folded_count += 1
-
-        return thumb_extended and folded_count >= 3
+        return folded_count == 4
 
     def handle_thumbs_up(self, detected):
 
@@ -820,11 +870,12 @@ class AirMouseWorker(QThread):
     # ======================================
     # GESTURE RECOGNITION
     # ======================================
-
     def detect_gesture(self, landmarks):
 
         thumb_tip = landmarks[4]
         index_tip = landmarks[8]
+        wrist = landmarks[0]
+        middle_mcp = landmarks[9]
 
         index_extended = landmarks[8].y < landmarks[6].y
         middle_extended = landmarks[12].y < landmarks[10].y
@@ -838,18 +889,27 @@ class AirMouseWorker(QThread):
             pinky_extended
         ])
 
-        pinch_distance = (
-            (thumb_tip.x - index_tip.x) ** 2
-            + (thumb_tip.y - index_tip.y) ** 2
-        ) ** 0.5
+        # Check curled fingers using wrist distances
+        finger_pairs = [
+            (landmarks[8], landmarks[6]),
+            (landmarks[12], landmarks[10]),
+            (landmarks[16], landmarks[14]),
+            (landmarks[20], landmarks[18])
+        ]
 
-        wrist = landmarks[0]
-        middle_mcp = landmarks[9]
+        folded_count = 0
 
-        palm_scale = (
-            (wrist.x - middle_mcp.x) ** 2
-            + (wrist.y - middle_mcp.y) ** 2
-        ) ** 0.5
+        for fingertip, pip in finger_pairs:
+            tip_distance = self.distance_between(fingertip, wrist)
+            pip_distance = self.distance_between(pip, wrist)
+
+            if tip_distance < pip_distance:
+                folded_count += 1
+
+        # Palm scale
+        palm_scale = self.distance_between(wrist, middle_mcp)
+
+        pinch_distance = self.distance_between(thumb_tip, index_tip)
 
         pinch_ratio = (
             pinch_distance / palm_scale
@@ -857,9 +917,15 @@ class AirMouseWorker(QThread):
             else 1.0
         )
 
-        if pinch_ratio < 0.30:
+        # FIST
+        if folded_count >= 4:
+            return "FIST"
+
+        # PINCH
+        elif pinch_ratio < 0.30:
             return "PINCH"
 
+        # ROCK SIGN
         elif (
             index_extended
             and pinky_extended
@@ -868,9 +934,11 @@ class AirMouseWorker(QThread):
         ):
             return "ROCK SIGN"
 
+        # OPEN PALM
         elif extended_count == 4:
             return "OPEN PALM"
 
+        # TWO FINGERS
         elif (
             index_extended
             and middle_extended
@@ -879,10 +947,120 @@ class AirMouseWorker(QThread):
         ):
             return "TWO FINGERS"
 
-        elif extended_count == 0:
-            return "FIST"
-
         return "UNKNOWN"
+    # ======================================
+    # VOLUME / BRIGHTNESS GESTURE CONTROL
+    # ======================================
+
+    def reset_vertical_control(self):
+        self.vertical_control_gesture = None
+        self.vertical_control_started_at = 0.0
+        self.vertical_control_anchor_y = None
+        self.system_control_value = None
+
+    def get_system_control_value(self, gesture):
+        try:
+            if gesture == "FIST" and VOLUME_CONTROL_AVAILABLE:
+                devices = AudioUtilities.GetSpeakers()
+                endpoint = devices.EndpointVolume
+                return int(round(
+                    endpoint.GetMasterVolumeLevelScalar() * 100
+                ))
+
+            if gesture == "OPEN PALM" and BRIGHTNESS_CONTROL_AVAILABLE:
+                values = sbc.get_brightness()
+                if isinstance(values, list):
+                    values = values[0]
+                return int(values)
+
+        except Exception as error:
+            self.background_status.emit(
+                f"System control unavailable: {type(error).__name__}: {error}"
+            )
+
+        return None
+
+    def set_system_control_value(self, gesture, value):
+        value = max(0, min(100, int(value)))
+
+        try:
+            if gesture == "FIST" and VOLUME_CONTROL_AVAILABLE:
+                devices = AudioUtilities.GetSpeakers()
+                endpoint = devices.EndpointVolume
+                endpoint.SetMasterVolumeLevelScalar(value / 100.0, None)
+                return True
+
+            if gesture == "OPEN PALM" and BRIGHTNESS_CONTROL_AVAILABLE:
+                sbc.set_brightness(value)
+                return True
+
+        except Exception as error:
+            self.background_status.emit(
+                f"System control unavailable: {type(error).__name__}: {error}"
+            )
+
+        return False
+
+    
+    def handle_vertical_control(self, gesture, landmarks):
+        """Adjust volume/brightness from relative vertical hand movement."""
+        now = time.perf_counter()
+        wrist_y = float(landmarks[0].y)
+
+        if gesture != self.vertical_control_gesture:
+            self.vertical_control_gesture = gesture
+            self.vertical_control_started_at = now
+            self.vertical_control_anchor_y = wrist_y
+            self.system_control_value = self.get_system_control_value(gesture)
+            if self.system_control_value is None:
+                dependency = (
+                    "pycaw" if gesture == "FIST" else "screen-brightness-control"
+                )
+                self.last_action = f"{gesture} CONTROL UNAVAILABLE"
+                self.background_status.emit(
+                    f"Install {dependency} to enable {gesture.lower()} control."
+                )
+            else:
+                self.last_action = (
+                    f"VOLUME READY: {self.system_control_value}%"
+                    if gesture == "FIST"
+                    else f"BRIGHTNESS READY: {self.system_control_value}%"
+                )
+            return True
+
+        if now - self.vertical_control_started_at < self.vertical_control_hold_seconds:
+            return True
+
+        if self.system_control_value is None:
+            return True
+
+        if self.vertical_control_anchor_y is None:
+            self.vertical_control_anchor_y = wrist_y
+            return True
+
+        movement = self.vertical_control_anchor_y - wrist_y
+        if abs(movement) < self.vertical_control_deadband:
+            return True
+
+        if now - self.last_system_control_time < self.system_control_interval:
+            return True
+
+        # Moving the hand up raises the level; moving it down lowers it.
+        steps = max(1, min(5, int(abs(movement) / self.vertical_control_deadband)))
+        change = steps * self.vertical_control_step * (1 if movement > 0 else -1)
+        new_value = max(0, min(100, self.system_control_value + change))
+
+        if new_value != self.system_control_value and self.set_system_control_value(gesture, new_value):
+            self.system_control_value = new_value
+            self.last_action = (
+                f"VOLUME: {new_value}%"
+                if gesture == "FIST"
+                else f"BRIGHTNESS: {new_value}%"
+            )
+            self.last_system_control_time = now
+            self.vertical_control_anchor_y = wrist_y
+
+        return True
 
     # ======================================
     # GESTURE ACTION HANDLER
@@ -1246,6 +1424,7 @@ class AirMouseWorker(QThread):
 
                         if len(hands) == 2:
 
+                            self.reset_vertical_control()
                             self.thumbs_up_since = None
                             self.thumbs_up_triggered = False
 
@@ -1287,6 +1466,7 @@ class AirMouseWorker(QThread):
 
                             if thumbs_down:
 
+                                self.reset_vertical_control()
                                 self.thumbs_up_since = None
                                 self.thumbs_up_triggered = False
 
@@ -1313,6 +1493,7 @@ class AirMouseWorker(QThread):
 
                                 if thumbs_up:
 
+                                    self.reset_vertical_control()
                                     self.handle_multi_hand_reaction(None)
                                     self.handle_thumbs_up(True)
 
@@ -1326,6 +1507,7 @@ class AirMouseWorker(QThread):
                                     gesture = self.detect_gesture(hand)
 
                                     if gesture == "ROCK SIGN":
+                                        self.reset_vertical_control()
                                         reaction_active = self.handle_multi_hand_reaction(
                                             "ROCK"
                                         )
@@ -1345,11 +1527,25 @@ class AirMouseWorker(QThread):
                                     else:
                                         self.handle_multi_hand_reaction(None)
                                         self.handle_gesture(gesture)
-                                        gesture_text = f"Gesture: {gesture}"
-                                        self.current_gesture = gesture
+
+                                        if gesture in ("FIST", "OPEN PALM"):
+                                            self.handle_vertical_control(gesture, hand)
+                                            gesture_text = (
+                                                "✊ MOVE UP/DOWN: VOLUME"
+                                                if gesture == "FIST"
+                                                else "🖐️ MOVE UP/DOWN: BRIGHTNESS"
+                                            )
+                                            self.current_gesture = gesture
+                                            # These modes use hand position, not cursor movement.
+                                            hand = None
+                                        else:
+                                            self.reset_vertical_control()
+                                            gesture_text = f"Gesture: {gesture}"
+                                            self.current_gesture = gesture
 
                         else:
 
+                            self.reset_vertical_control()
                             self.thumbs_up_since = None
                             self.thumbs_up_triggered = False
 
