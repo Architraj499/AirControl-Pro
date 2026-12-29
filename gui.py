@@ -461,6 +461,10 @@ class AirControlGUI(QMainWindow):
             ("✌️✌️", "DOUBLE PEACE", "Celebration", GOLD),
 
             ("👐", "DOUBLE OPEN PALM", "Wave effect", GREEN),
+
+            ("✊", "FIST + MOVE", "Volume up/down", CYAN),
+
+            ("🖐️", "OPEN PALM + MOVE", "Brightness up/down", GOLD),
         ]
 
         self.guide_labels = {}
@@ -1292,14 +1296,14 @@ class AirControlGUI(QMainWindow):
 
             "OPEN PALM": (
                 "🖐️",
-                "Open palm detected. No action assigned",
-                "NO ACTION"
+                "Move your open palm up/down to control screen brightness",
+                "BRIGHTNESS CONTROL"
             ),
 
             "FIST": (
                 "✊",
-                "Closed fist detected. No action assigned",
-                "NO ACTION"
+                "Move your closed fist up/down to control system volume",
+                "VOLUME CONTROL"
             ),
 
             "UNKNOWN": (
@@ -1358,6 +1362,16 @@ class AirControlGUI(QMainWindow):
 
             color = GOLD
             state = "TWO HANDS DETECTED"
+
+        elif gesture == "FIST":
+
+            color = CYAN
+            state = "VOLUME CONTROL - MOVE UP/DOWN"
+
+        elif gesture == "OPEN PALM":
+
+            color = GOLD
+            state = "BRIGHTNESS CONTROL - MOVE UP/DOWN"
 
         else:
 
