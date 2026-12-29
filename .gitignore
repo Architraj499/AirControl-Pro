@@ -11,7 +11,7 @@ Thumbs.db
 build/
 dist/
 *.spec
-
+!AirControlPro.spec
 # PyInstaller and release output
 build_temp/
 dist_release/
